@@ -84,7 +84,7 @@ def show_status(data: Path) -> None:
 def _check_requirements() -> None:
     missing_python = [
         module
-        for module in ("fitz", "gdown", "flask")
+        for module in ("fitz", "gdown", "flask", "mareches")
         if importlib.util.find_spec(module) is None
     ]
     if missing_python:
