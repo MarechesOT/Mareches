@@ -112,6 +112,15 @@ included beside the dictionary files.
    `data/dictionaries/corrections.json`. Confirmed corrections are applied to
    page text and layout blocks before text exports are written.
 
+   Finished PDFs get a bookmark outline. Existing numeric section bookmarks are
+   renamed using OCR headings near their start pages. PDFs without a usable
+   outline get conservative heading-based bookmarks instead. OCR headings can
+   be imperfect, so check the PDF outline in the review step; partial OCR
+   samples are not used to replace a full PDF's outline. The
+   `data/exports/space-savings.txt` report compares each processed PDF with its
+   original and gives total bytes and percentage saved (negative values mean a
+   PDF grew).
+
 3. Open `http://127.0.0.1:8765`, inspect/edit the pilot text, and save. Add local
    one-word-per-line dictionaries as UTF-8 `.txt` files under
    `data/dictionaries/`. Unknown words are only *not found in those files*;

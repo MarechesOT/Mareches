@@ -8,6 +8,7 @@ from pathlib import Path
 
 from mareches.core import (
     apply_ocr_corrections,
+    add_pdf_bookmarks,
     create_batches,
     load_ocr_corrections,
     process_pdf,
@@ -188,12 +189,89 @@ def _process_one(
         if corrections:
             corrected = apply_ocr_corrections(review_file, corrections)
             print(f"Applied {corrected} configured OCR correction(s).")
+        bookmarks = add_pdf_bookmarks(output, review_file)
+        print(f"Added or updated {bookmarks} PDF bookmark(s).")
         book_id = (relative_parent / Path(relative).stem).as_posix()
         print(write_text_export(review_file.parent, data_dir / "exports", book_id))
         print(write_tagged_text(review_file, data_dir / "exports", book_id))
         report_path = data_dir / "exports" / f"{book_id}.spellcheck.txt"
         print(write_spellcheck_report(review_file, report_path))
     return relative
+
+
+def _write_space_savings_report(
+    source_dir: Path,
+    processed_dir: Path,
+    data_dir: Path,
+    relative_files: list[str],
+) -> Path:
+    rows = []
+    for relative in relative_files:
+        source = source_dir / relative
+        processed = processed_dir / Path(relative).parent / Path(relative).name
+        if source.is_file() and processed.is_file():
+            source_bytes = source.stat().st_size
+            processed_bytes = processed.stat().st_size
+            rows.append((relative, source_bytes, processed_bytes))
+
+    original_total = sum(source_bytes for _, source_bytes, _ in rows)
+    processed_total = sum(processed_bytes for _, _, processed_bytes in rows)
+    saved_total = original_total - processed_total
+
+    def format_size(byte_count: int) -> str:
+        amount = float(abs(byte_count))
+        for unit in ("B", "KiB", "MiB", "GiB"):
+            if amount < 1024 or unit == "GiB":
+                value = f"{amount:.2f} {unit}"
+                break
+            amount /= 1024
+        return f"-{value}" if byte_count < 0 else value
+
+    lines = [
+        "PDF space-savings report",
+        "Positive savings mean the processed PDF is smaller; negative means it grew.",
+        "",
+        f"{'PDF':<52} {'Original':>12} {'Processed':>12} {'Saved':>12} {'Saved %':>9}",
+        "-" * 101,
+    ]
+    for relative, source_bytes, processed_bytes in rows:
+        saved = source_bytes - processed_bytes
+        percentage = saved / source_bytes * 100 if source_bytes else 0
+        lines.append(
+            f"{relative:<52.52} {format_size(source_bytes):>12} "
+            f"{format_size(processed_bytes):>12} {format_size(saved):>12} "
+            f"{percentage:>8.2f}%"
+        )
+    percentage = saved_total / original_total * 100 if original_total else 0
+    lines.extend([
+        "-" * 101,
+        f"{'TOTAL':<52} {format_size(original_total):>12} "
+        f"{format_size(processed_total):>12} {format_size(saved_total):>12} "
+        f"{percentage:>8.2f}%",
+        f"Processed PDFs included: {len(rows)}/{len(relative_files)}",
+    ])
+
+    target = data_dir / "exports" / "space-savings.txt"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = target.with_suffix(".txt.tmp")
+    temp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    temp.replace(target)
+    print(f"Space-savings report: {target}")
+    return target
+
+
+def _update_finished_pdf_bookmarks(
+    relative_files: list[str],
+    processed_dir: Path,
+    review_dir: Path,
+) -> None:
+    for relative in relative_files:
+        relative_path = Path(relative)
+        processed = processed_dir / relative_path.parent / relative_path.name
+        pages_path = review_dir / relative_path.parent / relative_path.stem / "pages.json"
+        if processed.is_file() and pages_path.is_file():
+            count = add_pdf_bookmarks(processed, pages_path)
+            print(f"{relative}: {count} PDF bookmark(s).")
 
 
 def _process(args: argparse.Namespace) -> None:
@@ -254,6 +332,8 @@ def _process(args: argparse.Namespace) -> None:
     else:
         selected = [name for name in pilot_files if name not in completed]
     if not args.approve_rest and not selected:
+        _update_finished_pdf_bookmarks(manifest["files"], processed, review)
+        _write_space_savings_report(source_dir, processed, data_dir, manifest["files"])
         remaining = max(0, len(manifest["files"]) - len(manifest["completed"]))
         if remaining:
             print(f"Pilot is prepared; {remaining} PDF(s) are waiting for your review and approval.")
@@ -287,6 +367,8 @@ def _process(args: argparse.Namespace) -> None:
             manifest["completed"].append(completed_relative)
             manifest["completed"].sort()
             _write_json(manifest_path, manifest)
+    _update_finished_pdf_bookmarks(manifest["files"], processed, review)
+    _write_space_savings_report(source_dir, processed, data_dir, manifest["files"])
     if failures:
         failed_files = ", ".join(relative for relative, _ in failures)
         raise RuntimeError(

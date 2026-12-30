@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import shutil
+import statistics
 import subprocess
 import zipfile
 from pathlib import Path
@@ -18,6 +19,15 @@ OCR_CONFUSABLES = (
     ("ס", "ם"), ("ם", "ס"), ("ן", "ו"), ("ו", "ן"),
     ("צ", "ע"), ("ע", "צ"),
 )
+TORAH_PORTION_NAMES = tuple(sorted({
+    "בראשית", "נח", "לךלך", "וירא", "חיישרה", "תולדות", "ויצא", "וישלח",
+    "וישב", "מקץ", "ויגש", "ויחי", "שמות", "וארא", "בא", "בשלח", "יתרו",
+    "משפטים", "תרומה", "תצוה", "כיתשא", "ויקהל", "פקודי", "ויקרא", "צו",
+    "שמיני", "תזריע", "מצורע", "אחרימות", "קדושים", "אמור", "בהר",
+    "בחוקותי", "במדבר", "נשא", "בהעלותך", "שלח", "קרח", "חוקת", "בלק",
+    "פינחס", "מטות", "מסעי", "דברים", "ואתחנן", "עקב", "ראה", "שופטים",
+    "כיתצא", "כיתבוא", "נצבים", "וילך", "האזינו", "וזאתהברכה",
+}, key=len, reverse=True))
 
 
 def load_dictionary_words(directory: Path) -> set[str]:
@@ -724,6 +734,166 @@ def _write_json_atomic(path: Path, data: dict) -> None:
     temp = path.with_suffix(path.suffix + ".tmp")
     temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     temp.replace(path)
+
+
+def _chapter_label(page: dict, min_size_ratio: float = 1.0) -> str | None:
+    height = float(page.get("height") or 0)
+    blocks = [
+        block for block in page.get("blocks", [])
+        if block.get("bbox") and block.get("text", "").strip()
+    ]
+    sizes = [
+        float(block["font_size"])
+        for block in blocks
+        if block.get("font_size") and float(block["font_size"]) > 0
+    ]
+    if not height or not sizes:
+        return None
+    typical_size = statistics.median(sizes)
+    candidates = []
+    for block in sorted(blocks, key=lambda item: float(item["bbox"][1])):
+        text = " ".join(block.get("text", "").split()).strip(" |")
+        y_ratio = float(block["bbox"][1]) / height
+        size = float(block.get("font_size") or 0)
+        hebrew_letters = sum("\u05d0" <= character <= "\u05ea" for character in text)
+        latin_letters = sum(character.isascii() and character.isalpha() for character in text)
+        noise = re.sub(
+            r"[\w\s\u0590-\u05ff׳״'\"־.,:;!?()\[\]–—-]",
+            "",
+            text,
+            flags=re.UNICODE,
+        )
+        if (
+            not 0.10 <= y_ratio <= 0.28
+            or size < typical_size * min_size_ratio
+            or hebrew_letters < 2
+            or latin_letters > max(2, hebrew_letters * 0.15)
+            or len(text) > 70
+            or len(noise) > max(2, len(text) // 4)
+            or "לקוטי שיחות" in text
+        ):
+            continue
+        candidates.append((y_ratio, text))
+    if not candidates:
+        return None
+    def normalize_spaced_letters(text: str) -> str:
+        normalized = []
+        single_letters = []
+
+        def append_letter_group() -> None:
+            if not single_letters:
+                return
+            joined = "".join(single_letters)
+            portion = next(
+                (
+                    candidate for candidate in TORAH_PORTION_NAMES
+                    if joined.startswith(candidate) and len(joined) - len(candidate) <= 1
+                ),
+                None,
+            )
+            if portion:
+                normalized.append(portion)
+                if len(joined) > len(portion):
+                    normalized.append(joined[len(portion):])
+            elif len(single_letters) >= 3:
+                normalized.append(joined)
+            else:
+                normalized.extend(single_letters)
+            single_letters.clear()
+
+        for word in text.split():
+            if len(word) == 1 and "\u05d0" <= word <= "\u05ea":
+                single_letters.append(word)
+                continue
+            append_letter_group()
+            normalized.append(word)
+        append_letter_group()
+        return " ".join(normalized)
+
+    selected = [normalize_spaced_letters(candidates[0][1])]
+    if (
+        len(candidates) > 1
+        and len(candidates[0][1]) <= 15
+        and candidates[1][0] - candidates[0][0] <= 0.09
+        and len(candidates[1][1]) <= 60
+    ):
+        selected.append(normalize_spaced_letters(candidates[1][1]))
+    return " — ".join(selected)
+
+
+def build_pdf_bookmarks(
+    pages: list[dict],
+    existing_toc: list[list],
+    fallback_min_size_ratio: float = 1.0,
+) -> list[list]:
+    page_data = {int(page["page"]): page for page in pages if page.get("page")}
+    valid_targets = {
+        int(item[2])
+        for item in existing_toc
+        if len(item) >= 3 and 1 < int(item[2]) <= len(pages)
+    }
+    if valid_targets:
+        toc = []
+        for level, title, page_number, *extra in existing_toc:
+            page_number = int(page_number)
+            if not 1 <= page_number <= len(pages):
+                continue
+            normalized_title = str(title).strip()
+            if page_number == 1 and normalized_title.casefold() == "start":
+                continue
+            if re.fullmatch(r"\d{1,3}", normalized_title):
+                label = _chapter_label(page_data.get(page_number, {}))
+                normalized_title = label or f"Section {normalized_title}"
+            toc.append([int(level), normalized_title, page_number, *extra])
+        return toc
+
+    toc = []
+    seen = set()
+    for page in pages:
+        page_number = int(page.get("page", 0))
+        label = _chapter_label(page, fallback_min_size_ratio)
+        if not label:
+            continue
+        key = label.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        toc.append([1, label, page_number])
+    return toc
+
+
+def add_pdf_bookmarks(pdf_path: Path, pages_path: Path) -> int:
+    try:
+        import pymupdf as fitz
+    except ImportError as error:
+        raise RuntimeError("PDF bookmarks require PyMuPDF. Install the project dependencies.") from error
+
+    data = json.loads(pages_path.read_text(encoding="utf-8"))
+    if data.get("is_sample"):
+        return 0
+    pages = data.get("pages", [])
+    fallback_min_size_ratio = 1.15 if "מפתח" in pdf_path.stem else 1.6
+    temp = pdf_path.with_name(pdf_path.stem + ".bookmarks.tmp.pdf")
+    if temp.exists():
+        temp.unlink()
+    with fitz.open(pdf_path) as document:
+        existing_toc = document.get_toc()
+        toc = build_pdf_bookmarks(pages, existing_toc, fallback_min_size_ratio)
+        if not toc:
+            return 0
+        if toc == existing_toc:
+            return len(toc)
+        document.set_toc(toc)
+        document.save(
+            temp,
+            garbage=4,
+            deflate=True,
+            deflate_images=True,
+            deflate_fonts=True,
+            clean=True,
+        )
+    temp.replace(pdf_path)
+    return len(toc)
 
 
 def process_pdf(

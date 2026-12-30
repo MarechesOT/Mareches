@@ -10,8 +10,10 @@ from xml.etree import ElementTree
 
 import pymupdf as fitz
 
-from mareches.cli import _download, _process, _process_one
+from mareches.cli import _download, _process, _process_one, _write_space_savings_report
 from mareches.core import (
+    add_pdf_bookmarks,
+    build_pdf_bookmarks,
     apply_ocr_corrections,
     _needs_ocr_for_languages,
     contextual_ocr_suggestions,
@@ -413,6 +415,124 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(len(json.loads(pages_path.read_text())["pages"]), 3)
             self.assertFalse(checkpoint.exists())
 
+    def test_pdf_bookmarks_rename_numeric_outline_entries_from_ocr_headings(self):
+        pages = [
+            {"page": 1, "height": 800, "blocks": []},
+            {
+                "page": 2,
+                "height": 800,
+                "blocks": [
+                    {"bbox": [20, 70, 40, 80], "text": "8", "font_size": 8},
+                    {"bbox": [20, 104, 220, 125], "text": "בראשית ב", "font_size": 16},
+                    {
+                        "bbox": [20, 136, 350, 154],
+                        "text": "סימני הגאולה בתקופתנו",
+                        "font_size": 12,
+                    },
+                    {"bbox": [20, 180, 400, 200], "text": "גוף הטקסט", "font_size": 10},
+                ],
+            },
+            {
+                "page": 3,
+                "height": 800,
+                "blocks": [
+                    {"bbox": [20, 104, 220, 125], "text": "נח א", "font_size": 16},
+                    {"bbox": [20, 136, 350, 154], "text": "כותרת הפרק", "font_size": 12},
+                    {"bbox": [20, 180, 400, 200], "text": "גוף הטקסט", "font_size": 10},
+                ],
+            },
+        ]
+        toc = build_pdf_bookmarks(
+            pages,
+            [[1, "Start", 1], [1, "01", 2], [1, "02", 3]],
+        )
+        self.assertEqual(toc, [
+            [1, "בראשית ב — סימני הגאולה בתקופתנו", 2],
+            [1, "נח א — כותרת הפרק", 3],
+        ])
+
+    def test_pdf_bookmarks_detect_headings_when_source_toc_is_invalid(self):
+        pages = [
+            {
+                "page": 1,
+                "height": 800,
+                "blocks": [
+                    {"bbox": [20, 120, 250, 140], "text": "מפתח ענינים", "font_size": 16},
+                    {"bbox": [20, 180, 400, 200], "text": "גלות", "font_size": 10},
+                ],
+            },
+            {
+                "page": 2,
+                "height": 800,
+                "blocks": [
+                    {"bbox": [20, 120, 250, 140], "text": "הכנת העולם לגאולה", "font_size": 16},
+                    {"bbox": [20, 180, 400, 200], "text": "גלות", "font_size": 10},
+                ],
+            },
+        ]
+        self.assertEqual(
+            build_pdf_bookmarks(pages, [[1, "01", 1], [1, "02", 1]]),
+            [[1, "מפתח ענינים", 1], [1, "הכנת העולם לגאולה", 2]],
+        )
+
+    def test_pdf_bookmarks_are_written_to_the_finished_pdf(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pdf_path = root / "book.pdf"
+            document = fitz.open()
+            document.new_page()
+            document.new_page()
+            document.set_toc([[1, "Start", 1], [1, "01", 2]])
+            document.save(pdf_path)
+            document.close()
+            pages_path = root / "pages.json"
+            pages_path.write_text(
+                json.dumps({
+                    "total_pages": 2,
+                    "pages": [
+                        {"page": 1, "height": 800, "blocks": []},
+                        {
+                            "page": 2,
+                            "height": 800,
+                            "blocks": [
+                                {"bbox": [20, 104, 220, 125], "text": "נח א", "font_size": 16},
+                                {
+                                    "bbox": [20, 136, 350, 154],
+                                    "text": "כותרת הפרק",
+                                    "font_size": 12,
+                                },
+                                {"bbox": [20, 180, 400, 200], "text": "גוף הטקסט", "font_size": 10},
+                            ],
+                        },
+                    ],
+                }),
+                encoding="utf-8",
+            )
+
+            self.assertEqual(add_pdf_bookmarks(pdf_path, pages_path), 1)
+            with fitz.open(pdf_path) as processed:
+                self.assertEqual(processed.get_toc(), [[1, "נח א — כותרת הפרק", 2]])
+
+    def test_space_savings_report_includes_per_pdf_and_total_savings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source_dir = root / "incoming"
+            processed_dir = root / "processed"
+            source_dir.mkdir()
+            processed_dir.mkdir()
+            (source_dir / "book.pdf").write_bytes(b"x" * 1000)
+            (processed_dir / "book.pdf").write_bytes(b"x" * 700)
+            report = _write_space_savings_report(
+                source_dir,
+                processed_dir,
+                root / "data",
+                ["book.pdf"],
+            )
+            text = report.read_text(encoding="utf-8")
+            self.assertIn("book.pdf", text)
+            self.assertIn("30.00%", text)
+            self.assertIn("TOTAL", text)
+
     def test_review_editor_flags_dictionary_misses_and_saves_edits(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -654,7 +774,9 @@ class CoreTests(unittest.TestCase):
 
             with patch("mareches.cli.process_pdf") as process_mock, patch(
                 "mareches.cli.load_ocr_corrections", return_value={}
-            ), patch("mareches.cli.write_text_export"), patch(
+            ), patch("mareches.cli.add_pdf_bookmarks") as bookmarks_mock, patch(
+                "mareches.cli.write_text_export"
+            ), patch(
                 "mareches.cli.write_tagged_text"
             ), patch("mareches.cli.write_spellcheck_report"):
                 result = _process_one(
@@ -668,6 +790,7 @@ class CoreTests(unittest.TestCase):
 
             self.assertEqual(result, "Book.pdf")
             process_mock.assert_not_called()
+            bookmarks_mock.assert_called_once_with(output_dir / "Book.pdf", pages_path)
 
 
 if __name__ == "__main__":
