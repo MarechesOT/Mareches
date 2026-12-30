@@ -1,1 +1,5 @@
-{"name": "Python 3", "image": "mcr.microsoft.com/devcontainers/python:3"}
+{
+  "name": "Python 3",
+  "image": "mcr.microsoft.com/devcontainers/python:3",
+  "postCreateCommand": "sudo apt-get update && sudo apt-get install -y tesseract-ocr tesseract-ocr-eng tesseract-ocr-heb tesseract-ocr-yid hunspell hunspell-he"
+}

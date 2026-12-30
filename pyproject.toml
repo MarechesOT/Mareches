@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mareches"
+version = "0.1.0"
+description = "Local PDF preparation, OCR review, and EPUB export"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "Flask>=3.0",
+    "gdown>=5.2",
+    "PyMuPDF>=1.24",
+]
+
+[project.scripts]
+mareches = "mareches.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+mareches = ["*.json", "dictionaries/yiddish/*"]
